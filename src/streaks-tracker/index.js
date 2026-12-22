@@ -14,7 +14,8 @@ const PAGE_REFRESH = 'Add-Ons > Streaks Tracker >> Refresh';
 
 const SETTING = {
 	hideUnfollowed: 'addon.streaks-tracker.hide-unfollowed',
-	minimum: 'addon.streaks-tracker.minimum-count',
+	minimumFollowed: 'addon.streaks-tracker.minimum-followed',
+	minimumUnfollowed: 'addon.streaks-tracker.minimum-unfollowed',
 	refresh: 'addon.streaks-tracker.refresh-seconds',
 	expiringFirst: 'addon.streaks-tracker.expiring-first',
 	pendingFirst: 'addon.streaks-tracker.pending-first',
@@ -137,6 +138,15 @@ function humanState(state) {
 	return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
+function clampMinimum(value) {
+	const parsed = parseInt(value, 10);
+	if (!Number.isFinite(parsed) || parsed < 0)
+		return 0;
+	if (parsed > 9999)
+		return 9999;
+	return parsed;
+}
+
 function channelName(entry) {
 	return entry.displayName || entry.login;
 }
@@ -184,22 +194,28 @@ class StreaksTracker extends Addon {
 			changed: listChanged
 		});
 
-		this.settings.add(SETTING.minimum, {
+		this.settings.add(SETTING.minimumFollowed, {
 			default: 0,
 			ui: {
 				sort: 1,
 				path: PAGE_LIST,
-				title: 'Minimum streak number',
-				description: 'Channels with a streak smaller than this will be excluded from the list and counter. 0 shows every streak.',
+				title: 'Minimum streak count (following)',
+				description: 'Hide a channel you follow when its streak is below this. 0 shows every channel.',
 				component: 'setting-text-box',
-				process(value) {
-					const parsed = parseInt(value, 10);
-					if (!Number.isFinite(parsed) || parsed < 0)
-						return 0;
-					if (parsed > 9999)
-						return 9999;
-					return parsed;
-				}
+				process: clampMinimum
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.minimumUnfollowed, {
+			default: 0,
+			ui: {
+				sort: 2,
+				path: PAGE_LIST,
+				title: 'Minimum streak count (not following)',
+				description: 'Hide a channel you do not follow when its streak is below this. 0 shows every channel.',
+				component: 'setting-text-box',
+				process: clampMinimum
 			},
 			changed: listChanged
 		});
@@ -207,7 +223,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.expiringFirst, {
 			default: true,
 			ui: {
-				sort: 2,
+				sort: 3,
 				path: PAGE_LIST,
 				title: 'Move expiring streaks to the top',
 				description: 'List channels that are at risk of losing the streak before the others.',
@@ -219,7 +235,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.pendingFirst, {
 			default: true,
 			ui: {
-				sort: 3,
+				sort: 4,
 				path: PAGE_LIST,
 				title: 'Move pending streaks to the top',
 				description: 'List channels that have not had their current stream counted to the streak before others, but after expiring (if applicable).',
@@ -231,7 +247,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.groupLive, {
 			default: true,
 			ui: {
-				sort: 4,
+				sort: 5,
 				path: PAGE_LIST,
 				title: 'Group by live and offline',
 				description: 'Within each of those groups, list live channels before offline channels. Turn this off to hide the Live and Offline labels.',
@@ -243,7 +259,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.sort, {
 			default: 'count',
 			ui: {
-				sort: 5,
+				sort: 6,
 				path: PAGE_LIST,
 				title: 'Sort within groups',
 				description: 'Streak number puts the highest count first. Channel name is alphabetical (case-insensitive).',
@@ -259,7 +275,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.showFollow, {
 			default: true,
 			ui: {
-				sort: 6,
+				sort: 7,
 				path: PAGE_LIST,
 				title: 'Show following hints',
 				description: 'Show Following or Not Following next to the channel name.',
@@ -271,7 +287,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.showSave, {
 			default: true,
 			ui: {
-				sort: 7,
+				sort: 8,
 				path: PAGE_LIST,
 				title: 'Show save link',
 				description: 'Show while a streak is still inside Twitch\'s recovery window.',
@@ -283,7 +299,7 @@ class StreaksTracker extends Addon {
 		this.settings.add(SETTING.stamp, {
 			default: 'datetime',
 			ui: {
-				sort: 8,
+				sort: 9,
 				path: PAGE_LIST,
 				title: 'Status detail',
 				description: 'How much detail to show for counted and expiring streaks.',
@@ -352,11 +368,8 @@ class StreaksTracker extends Addon {
 		return !!this.settings.get(key);
 	}
 
-	minimumCount() {
-		const value = parseInt(this.settings.get(SETTING.minimum), 10);
-		if (!Number.isFinite(value) || value < 0)
-			return 0;
-		return value;
+	minimumCount(key) {
+		return clampMinimum(this.settings.get(key));
 	}
 
 	stampMode() {
@@ -374,21 +387,29 @@ class StreaksTracker extends Addon {
 	}
 
 	// Follow tags need the query while the dialog is open. Hiding unfollowed
-	// channels also needs it while the dialog is closed, so the badge matches.
+	// channels, or using a different minimum for them, also needs it while
+	// the dialog is closed, so the badge matches.
 	needsFollows() {
 		if (this.flag(SETTING.hideUnfollowed))
+			return true;
+		if (this.minimumCount(SETTING.minimumFollowed) !== this.minimumCount(SETTING.minimumUnfollowed))
 			return true;
 		return this._open && this.flag(SETTING.showFollow);
 	}
 
 	shownEntries() {
-		const minimum = this.minimumCount();
+		const followedMin = this.minimumCount(SETTING.minimumFollowed);
+		const unfollowedMin = this.minimumCount(SETTING.minimumUnfollowed);
+		const unknownMin = Math.min(followedMin, unfollowedMin);
 		const hideUnfollowed = this.flag(SETTING.hideUnfollowed);
 		const filtered = [];
 		for (const entry of this.view.entries) {
-			if (entry.value < minimum)
+			const known = this._follows && this._follows.has(entry.channelId);
+			const following = known && this._follows.get(entry.channelId);
+			if (hideUnfollowed && known && !following)
 				continue;
-			if (hideUnfollowed && this._follows && this._follows.has(entry.channelId) && !this._follows.get(entry.channelId))
+			const minimum = known ? (following ? followedMin : unfollowedMin) : unknownMin;
+			if (entry.value < minimum)
 				continue;
 			filtered.push(entry);
 		}
@@ -928,11 +949,11 @@ class StreaksTracker extends Addon {
 
 	fallbackTip(label) {
 		return createElement('div', {
-			className: 'streaks-tracker-tip',
-			role: 'tooltip'
-		},
-		createElement('div', { className: 'streaks-tracker-tip-arrow', 'aria-hidden': 'true' }),
-		label);
+				className: 'streaks-tracker-tip',
+				role: 'tooltip'
+			},
+			createElement('div', { className: 'streaks-tracker-tip-arrow', 'aria-hidden': 'true' }),
+			label);
 	}
 
 	onButtonClick(event) {
@@ -1088,19 +1109,19 @@ class StreaksTracker extends Addon {
 	buildRow(entry) {
 		const href = `/${encodeURIComponent(entry.login)}`;
 		const channel = createElement('a', {
-			className: 'streaks-tracker-channel persistent-notification',
-			href,
-			'data-login': entry.login
-		},
-		this.buildAvatar(entry),
-		createElement('div', { className: 'streaks-tracker-copy persistent-notification__area' },
-			createElement('div', { className: 'persistent-notification__body streaks-tracker-name' },
-				createElement('span', { className: 'streaks-tracker-name-text' }, channelName(entry)),
-				this.followTag(entry),
-				this.expiringTag(entry)
-			),
-			this.buildDetail(entry)
-		));
+				className: 'streaks-tracker-channel persistent-notification',
+				href,
+				'data-login': entry.login
+			},
+			this.buildAvatar(entry),
+			createElement('div', { className: 'streaks-tracker-copy persistent-notification__area' },
+				createElement('div', { className: 'persistent-notification__body streaks-tracker-name' },
+					createElement('span', { className: 'streaks-tracker-name-text' }, channelName(entry)),
+					this.followTag(entry),
+					this.expiringTag(entry)
+				),
+				this.buildDetail(entry)
+			));
 		channel.addEventListener('click', event => this.onRowClick(event));
 
 		const parts = [channel];
