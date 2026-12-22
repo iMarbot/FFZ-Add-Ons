@@ -22,6 +22,7 @@ const SETTING = {
 	sort: 'addon.streaks-tracker.sort',
 	showFollow: 'addon.streaks-tracker.show-follow',
 	showSave: 'addon.streaks-tracker.show-save',
+	stamp: 'addon.streaks-tracker.stamp',
 	showBadge: 'addon.streaks-tracker.show-badge',
 	badgePending: 'addon.streaks-tracker.badge-pending'
 };
@@ -279,6 +280,23 @@ class StreaksTracker extends Addon {
 			changed: listChanged
 		});
 
+		this.settings.add(SETTING.stamp, {
+			default: 'datetime',
+			ui: {
+				sort: 8,
+				path: PAGE_LIST,
+				title: 'Status detail',
+				description: 'How much detail to show for counted and expiring streaks.',
+				component: 'setting-select-box',
+				data: [
+					{ value: 'datetime', title: 'Date and Time' },
+					{ value: 'date', title: 'Just Date' },
+					{ value: 'none', title: 'Neither' }
+				]
+			},
+			changed: listChanged
+		});
+
 		this.settings.add(SETTING.showBadge, {
 			default: true,
 			ui: {
@@ -339,6 +357,13 @@ class StreaksTracker extends Addon {
 		if (!Number.isFinite(value) || value < 0)
 			return 0;
 		return value;
+	}
+
+	stampMode() {
+		const value = this.settings.get(SETTING.stamp);
+		if (value === 'date' || value === 'none')
+			return value;
+		return 'datetime';
 	}
 
 	refreshMs() {
@@ -1178,18 +1203,28 @@ class StreaksTracker extends Addon {
 		if (state && lowered !== 'active' && !expiring)
 			add(state);
 
+		const mode = this.stampMode();
 		const expires = formatStamp(entry.expiresAt);
-		if (expires) {
-			add(createElement('span', { className: 'streaks-tracker-expires' },
-				this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires)));
+		if (expires && mode !== 'none') {
+			const text = mode === 'date'
+				? this.t('addon.streaks-tracker.expires-date', 'Expiring on {date}', expires)
+				: this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires);
+			add(createElement('span', { className: 'streaks-tracker-expires' }, text));
 			return detail;
 		}
-		if (expiring)
+		if (expires || expiring)
+			return detail;
+
+		if (mode === 'none')
 			return detail;
 
 		const counted = formatStamp(entry.achievedAt);
-		if (counted)
-			add(this.t('addon.streaks-tracker.counted', 'Counted on {date} at {time}', counted));
+		if (counted) {
+			const text = mode === 'date'
+				? this.t('addon.streaks-tracker.counted-date', 'Counted on {date}', counted)
+				: this.t('addon.streaks-tracker.counted', 'Counted on {date} at {time}', counted);
+			add(text);
+		}
 
 		return detail;
 	}
