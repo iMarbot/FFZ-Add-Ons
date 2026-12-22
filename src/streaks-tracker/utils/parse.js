@@ -95,6 +95,26 @@ function isLive(entry) {
 	return !!(entry.stream && entry.stream.id);
 }
 
+// At risk means Twitch marked the streak suspended or expiring, or sent a
+// recovery time. An empty expiresAt is not enough on its own.
+function isAtRisk(entry) {
+	if (!entry)
+		return false;
+	if (entry.isSuspended)
+		return true;
+
+	const state = typeof entry.state === 'string'
+		? entry.state.trim().toLowerCase().split('_').join(' ')
+		: '';
+	if (state === 'suspended' || state === 'expiring')
+		return true;
+
+	if (typeof entry.expiresAt !== 'string' || !entry.expiresAt.trim())
+		return false;
+
+	return !Number.isNaN(new Date(entry.expiresAt).getTime());
+}
+
 function copyOptional(target, source, key) {
 	if (source[key] == null || source[key] === '')
 		delete target[key];
@@ -249,4 +269,67 @@ function applyStreakReads(previous, allResult, needsResult) {
 	};
 }
 
-export { applyStreakReads, isLive, mergeWatchStreaks, parseRow };
+function entryName(entry) {
+	return String(entry.displayName || entry.login || '').toLocaleLowerCase();
+}
+
+function compareNames(left, right) {
+	const leftName = entryName(left);
+	const rightName = entryName(right);
+	if (leftName < rightName)
+		return -1;
+	if (leftName > rightName)
+		return 1;
+	if (left.login < right.login)
+		return -1;
+	if (left.login > right.login)
+		return 1;
+	return 0;
+}
+
+// Display order. Does not change the stored list. Expiring comes before
+// pending when both pins are on. Live and offline split those groups only
+// when groupLive is set. Count is highest first. Names ignore letter case.
+function orderEntries(entries, options) {
+	const list = entries.slice();
+	const expiringFirst = !!(options && options.expiringFirst);
+	const pendingFirst = !!(options && options.pendingFirst);
+	const groupLive = !!(options && options.groupLive);
+	const byName = !!(options && options.sort === 'name');
+
+	const bucket = entry => {
+		if (expiringFirst && isAtRisk(entry))
+			return 0;
+		if (pendingFirst && entry.due)
+			return expiringFirst ? 1 : 0;
+		if (expiringFirst && pendingFirst)
+			return 2;
+		if (expiringFirst || pendingFirst)
+			return 1;
+		return 0;
+	};
+
+	list.sort((left, right) => {
+		const rank = bucket(left) - bucket(right);
+		if (rank)
+			return rank;
+
+		if (groupLive && isLive(left) !== isLive(right))
+			return isLive(left) ? -1 : 1;
+
+		if (byName) {
+			const name = compareNames(left, right);
+			if (name)
+				return name;
+			return right.value - left.value;
+		}
+
+		if (left.value !== right.value)
+			return right.value - left.value;
+		return compareNames(left, right);
+	});
+
+	return list;
+}
+
+export { applyStreakReads, isAtRisk, isLive, mergeWatchStreaks, orderEntries, parseRow };

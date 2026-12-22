@@ -1,13 +1,30 @@
 import WATCH_STREAKS_QUERY from './gql/watch-streaks.gql';
 import FOLLOW_QUERY from './gql/follows.gql';
 import STYLE_URL from './styles.scss';
-import { applyStreakReads, isLive } from './utils/parse.js';
+import { applyStreakReads, isAtRisk, isLive, orderEntries } from './utils/parse.js';
 
 const { createElement } = FrankerFaceZ.utilities.dom;
 
 const CACHE_KEY = 'addon.streaks-tracker.cache';
-const POLL_MS = 5 * 60 * 1000;
 const FOLLOW_CHUNK = 100;
+const DEFAULT_REFRESH_SECONDS = 5 * 60;
+const PAGE_LIST = 'Add-Ons > Streaks Tracker >> List';
+const PAGE_BADGE = 'Add-Ons > Streaks Tracker >> Button Badge';
+const PAGE_REFRESH = 'Add-Ons > Streaks Tracker >> Refresh';
+
+const SETTING = {
+	hideUnfollowed: 'addon.streaks-tracker.hide-unfollowed',
+	minimum: 'addon.streaks-tracker.minimum-count',
+	refresh: 'addon.streaks-tracker.refresh-seconds',
+	expiringFirst: 'addon.streaks-tracker.expiring-first',
+	pendingFirst: 'addon.streaks-tracker.pending-first',
+	groupLive: 'addon.streaks-tracker.group-live',
+	sort: 'addon.streaks-tracker.sort',
+	showFollow: 'addon.streaks-tracker.show-follow',
+	showSave: 'addon.streaks-tracker.show-save',
+	showBadge: 'addon.streaks-tracker.show-badge',
+	badgePending: 'addon.streaks-tracker.badge-pending'
+};
 
 // Twitch watch-streak flame (viewBox 0 0 20 20), the icon used on streak rows.
 const FLAME_PATH = 'M11 4.5L9 2L4.80069 6.8992C3.63871 8.25484 3 9.98143 3 11.7669C3 15.2094 5.79065 18 9.23308 18H10.8803C14.2601 18 17 15.2601 17 11.8803C17 10.0192 16.3475 8.21702 15.1561 6.78728L12 3L11 4.5ZM6.3192 8.20078L9 5L11 7.5L12 6L13.6196 8.06765C14.5115 9.13795 15 10.4871 15 11.8803C15 13.965 13.4516 15.688 11.4421 15.962C11.7975 15.4931 12 14.9133 12 14.3028C12 13.7831 11.8231 13.2789 11.4985 12.8731L10 11L8.50148 12.8731C8.17686 13.2789 8 13.7831 8 14.3028C8 14.9057 8.19744 15.4786 8.5446 15.9443C6.53418 15.6155 5 13.8704 5 11.7669C5 10.4589 5.46792 9.19394 6.3192 8.20078Z';
@@ -75,20 +92,6 @@ function recoveryOpen(value) {
 	return !!date && date.getTime() > Date.now();
 }
 
-// At risk means Twitch marked the streak suspended or expiring, or sent a
-// recovery time. An empty expiresAt is not enough on its own.
-function streakAtRisk(entry) {
-	if (entry.isSuspended)
-		return true;
-
-	const state = humanState(entry.state);
-	const lowered = state ? state.toLowerCase() : '';
-	if (lowered === 'suspended' || lowered === 'expiring')
-		return true;
-
-	return !!parsedTime(entry.expiresAt);
-}
-
 function browserLocales() {
 	if (typeof navigator === 'undefined')
 		return undefined;
@@ -141,6 +144,7 @@ class StreaksTracker extends Addon {
 	constructor(...args) {
 		super(...args);
 
+		this.inject('settings');
 		this.inject('site');
 		this.inject('site.fine');
 		this.inject('site.apollo');
@@ -161,6 +165,215 @@ class StreaksTracker extends Addon {
 			status: 'loading',
 			entries: []
 		};
+		this.addSettings();
+	}
+
+	addSettings() {
+		const listChanged = () => this.onListChanged();
+
+		this.settings.add(SETTING.hideUnfollowed, {
+			default: false,
+			ui: {
+				sort: 0,
+				path: PAGE_LIST,
+				title: 'Hide channels you don\'t follow',
+				description: 'Channels you don\' follow will be excluded from the list and counter.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.minimum, {
+			default: 0,
+			ui: {
+				sort: 1,
+				path: PAGE_LIST,
+				title: 'Minimum streak number',
+				description: 'Channels with a streak smaller than this will be excluded from the list and counter. 0 shows every streak.',
+				component: 'setting-text-box',
+				process(value) {
+					const parsed = parseInt(value, 10);
+					if (!Number.isFinite(parsed) || parsed < 0)
+						return 0;
+					if (parsed > 9999)
+						return 9999;
+					return parsed;
+				}
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.expiringFirst, {
+			default: true,
+			ui: {
+				sort: 2,
+				path: PAGE_LIST,
+				title: 'Move expiring streaks to the top',
+				description: 'List channels that are at risk of losing the streak before the others.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.pendingFirst, {
+			default: true,
+			ui: {
+				sort: 3,
+				path: PAGE_LIST,
+				title: 'Move pending streaks to the top',
+				description: 'List channels that have not had their current stream counted to the streak before others, but after expiring (if applicable).',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.groupLive, {
+			default: true,
+			ui: {
+				sort: 4,
+				path: PAGE_LIST,
+				title: 'Group by live and offline',
+				description: 'Within each of those groups, list live channels before offline channels. Turn this off to hide the Live and Offline labels.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.sort, {
+			default: 'count',
+			ui: {
+				sort: 5,
+				path: PAGE_LIST,
+				title: 'Sort within groups',
+				description: 'Streak number puts the highest count first. Channel name is alphabetical (case-insensitive).',
+				component: 'setting-select-box',
+				data: [
+					{ value: 'count', title: 'Streak count' },
+					{ value: 'name', title: 'Channel name' }
+				]
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.showFollow, {
+			default: true,
+			ui: {
+				sort: 6,
+				path: PAGE_LIST,
+				title: 'Show following hints',
+				description: 'Show Following or Not Following next to the channel name.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.showSave, {
+			default: true,
+			ui: {
+				sort: 7,
+				path: PAGE_LIST,
+				title: 'Show save link',
+				description: 'Show while a streak is still inside Twitch\'s recovery window.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.showBadge, {
+			default: true,
+			ui: {
+				sort: 0,
+				path: PAGE_BADGE,
+				title: 'Show button badge',
+				description: 'Show a count on the Watch Streaks button. By default, the count is just expiring streaks.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.badgePending, {
+			default: true,
+			ui: {
+				sort: 1,
+				path: PAGE_BADGE,
+				title: 'Include pending streaks',
+				description: 'Include streaks that are pending in the count. A streak that is both pending and expiring is only counted once.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
+		this.settings.add(SETTING.refresh, {
+			default: DEFAULT_REFRESH_SECONDS,
+			ui: {
+				sort: 0,
+				path: PAGE_REFRESH,
+				title: 'Auto-refresh',
+				description: 'How often to reload streaks while this tab is visible.',
+				component: 'setting-select-box',
+				data: [
+					{ value: 60, title: '1 minute' },
+					{ value: 120, title: '2 minutes' },
+					{ value: 300, title: '5 minutes' },
+					{ value: 600, title: '10 minutes' },
+					{ value: 900, title: '15 minutes' },
+					{ value: 1800, title: '30 minutes' }
+				]
+			},
+			changed: () => this.schedule()
+		});
+	}
+
+	onListChanged() {
+		if (this.needsFollows() && this.view.entries.length)
+			this.loadFollows(this.view.entries, this._request);
+		this.renderAll();
+	}
+
+	flag(key) {
+		return !!this.settings.get(key);
+	}
+
+	minimumCount() {
+		const value = parseInt(this.settings.get(SETTING.minimum), 10);
+		if (!Number.isFinite(value) || value < 0)
+			return 0;
+		return value;
+	}
+
+	refreshMs() {
+		const seconds = Number(this.settings.get(SETTING.refresh));
+		if (!Number.isFinite(seconds) || seconds < 60)
+			return DEFAULT_REFRESH_SECONDS * 1000;
+		return seconds * 1000;
+	}
+
+	// Follow tags need the query while the dialog is open. Hiding unfollowed
+	// channels also needs it while the dialog is closed, so the badge matches.
+	needsFollows() {
+		if (this.flag(SETTING.hideUnfollowed))
+			return true;
+		return this._open && this.flag(SETTING.showFollow);
+	}
+
+	shownEntries() {
+		const minimum = this.minimumCount();
+		const hideUnfollowed = this.flag(SETTING.hideUnfollowed);
+		const filtered = [];
+		for (const entry of this.view.entries) {
+			if (entry.value < minimum)
+				continue;
+			if (hideUnfollowed && this._follows && this._follows.has(entry.channelId) && !this._follows.get(entry.channelId))
+				continue;
+			filtered.push(entry);
+		}
+
+		return orderEntries(filtered, {
+			expiringFirst: this.flag(SETTING.expiringFirst),
+			pendingFirst: this.flag(SETTING.pendingFirst),
+			groupLive: this.flag(SETTING.groupLive),
+			sort: this.settings.get(SETTING.sort) === 'name' ? 'name' : 'count'
+		});
 	}
 
 	onEnable() {
@@ -307,7 +520,7 @@ class StreaksTracker extends Addon {
 			entries: applied.entries
 		};
 		this.renderAll();
-		if (this._open)
+		if (this.needsFollows())
 			this.loadFollows(applied.entries, this._request);
 		return true;
 	}
@@ -365,7 +578,7 @@ class StreaksTracker extends Addon {
 		this._timer = setTimeout(() => {
 			this._timer = null;
 			this.refresh().finally(() => this.schedule());
-		}, POLL_MS);
+		}, this.refreshMs());
 	}
 
 	onVisibility() {
@@ -467,7 +680,7 @@ class StreaksTracker extends Addon {
 			entries: applied.entries
 		};
 		this.renderAll();
-		if (this._open)
+		if (this.needsFollows())
 			this.loadFollows(applied.entries, request);
 	}
 
@@ -743,7 +956,7 @@ class StreaksTracker extends Addon {
 		button.setAttribute('aria-label', this.t('addon.streaks-tracker.button', 'Watch Streaks'));
 
 		let badge = anchor.querySelector('.streaks-tracker-badge');
-		const due = this.dueCount();
+		const due = this.badgeCount();
 		if (due > 0) {
 			if (!badge) {
 				badge = createElement('span', { className: 'onsite-notifications__badge streaks-tracker-badge' });
@@ -754,10 +967,14 @@ class StreaksTracker extends Addon {
 			badge.remove();
 	}
 
-	dueCount() {
+	badgeCount() {
+		if (!this.flag(SETTING.showBadge))
+			return 0;
+
+		const includePending = this.flag(SETTING.badgePending);
 		let count = 0;
-		for (const entry of this.view.entries) {
-			if (entry.due)
+		for (const entry of this.shownEntries()) {
+			if (isAtRisk(entry) || (includePending && entry.due))
 				count++;
 		}
 		return count;
@@ -797,13 +1014,16 @@ class StreaksTracker extends Addon {
 	}
 
 	subtitle() {
-		const count = this.view.entries.length;
 		if (this.view.status === 'loading')
 			return this.t('addon.streaks-tracker.loading', 'Loading streaks\u2026');
 		if (this.view.status === 'signed-out')
 			return this.t('addon.streaks-tracker.signed-out.short', 'Signed out');
 		if (this.view.status === 'error')
 			return this.t('addon.streaks-tracker.error.short', 'Could not load');
+
+		const count = this.shownEntries().length;
+		if (!count && this.view.entries.length)
+			return this.t('addon.streaks-tracker.filtered.short', 'None match');
 		if (!count)
 			return this.t('addon.streaks-tracker.empty.short', 'No streaks');
 
@@ -821,11 +1041,15 @@ class StreaksTracker extends Addon {
 			return this.message(this.t('addon.streaks-tracker.signed-out', 'Sign in to see your watch streaks.'));
 		if (this.view.status === 'error')
 			return this.message(this.t('addon.streaks-tracker.error', 'Could not load watch streaks.'));
-		if (!this.view.entries.length)
+
+		const shown = this.shownEntries();
+		if (!shown.length && this.view.entries.length)
+			return this.message(this.t('addon.streaks-tracker.filtered', 'No streaks match these settings.'));
+		if (!shown.length)
 			return this.message(this.t('addon.streaks-tracker.empty', 'You have no watch streaks.'));
 
 		const list = createElement('div', { className: 'scrollable-area streaks-tracker-list' });
-		for (const entry of this.view.entries)
+		for (const entry of shown)
 			list.appendChild(this.buildRow(entry));
 		return list;
 	}
@@ -855,7 +1079,7 @@ class StreaksTracker extends Addon {
 		channel.addEventListener('click', event => this.onRowClick(event));
 
 		const parts = [channel];
-		if (recoveryOpen(entry.expiresAt))
+		if (this.flag(SETTING.showSave) && recoveryOpen(entry.expiresAt))
 			parts.push(this.buildSaveLink(entry));
 		parts.push(createElement('div', { className: 'streaks-tracker-count' },
 			flameSvg(16),
@@ -866,6 +1090,8 @@ class StreaksTracker extends Addon {
 	}
 
 	followTag(entry) {
+		if (!this.flag(SETTING.showFollow))
+			return null;
 		if (!this._follows || !this._follows.has(entry.channelId))
 			return null;
 
@@ -880,7 +1106,7 @@ class StreaksTracker extends Addon {
 	}
 
 	expiringTag(entry) {
-		if (!streakAtRisk(entry))
+		if (!isAtRisk(entry))
 			return null;
 
 		return createElement('span', {
@@ -933,13 +1159,15 @@ class StreaksTracker extends Addon {
 			detail.appendChild(typeof node === 'string' ? document.createTextNode(node) : node);
 		};
 
-		if (isLive(entry))
-			add(createElement('span', { className: 'streaks-tracker-live' }, this.t('addon.streaks-tracker.live', 'Live')));
-		else
-			add(this.t('addon.streaks-tracker.offline', 'Offline'));
+		if (this.flag(SETTING.groupLive)) {
+			if (isLive(entry))
+				add(createElement('span', { className: 'streaks-tracker-live' }, this.t('addon.streaks-tracker.live', 'Live')));
+			else
+				add(this.t('addon.streaks-tracker.offline', 'Offline'));
+		}
 
 		if (entry.due) {
-			add(createElement('span', { className: 'streaks-tracker-due' }, this.t('addon.streaks-tracker.due', 'Pending Watch')));
+			add(createElement('span', { className: 'streaks-tracker-due' }, this.t('addon.streaks-tracker.due', 'Pending')));
 			return detail;
 		}
 
@@ -952,7 +1180,8 @@ class StreaksTracker extends Addon {
 
 		const expires = formatStamp(entry.expiresAt);
 		if (expires) {
-			add(this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires));
+			add(createElement('span', { className: 'streaks-tracker-expires' },
+				this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires)));
 			return detail;
 		}
 		if (expiring)

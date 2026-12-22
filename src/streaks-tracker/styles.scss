@@ -244,7 +244,7 @@
 .streaks-tracker-save:active,
 .streaks-tracker-save:visited,
 .streaks-tracker-save:visited:hover {
-	color: var(--color-orange-12, #ff983a);
+	color: var(--color-fill-warn);
 	font-size: 1.2rem;
 	font-weight: 600;
 	line-height: 1.4;
@@ -337,7 +337,11 @@
 }
 
 .streaks-tracker-due {
-	color: var(--color-orange-12, #ff983a);
+	color: var(--color-fill-warn);
+}
+
+.streaks-tracker-expires {
+	color: #ff8f8f;
 }
 
 .streaks-tracker-count {
@@ -355,7 +359,7 @@
 .streaks-tracker-count svg {
 	width: 1.6rem;
 	height: 1.6rem;
-	color: var(--color-orange-12, #ff983a);
+	color: var(--color-fill-warn);
 }
 
 .streaks-tracker-badge {
