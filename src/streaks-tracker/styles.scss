@@ -311,6 +311,10 @@
 	color: #5dca96;
 }
 
+.tw-root--theme-light .streaks-tracker-follow--yes {
+	color: #0a6640;
+}
+
 .streaks-tracker-follow--no {
 	background: var(--color-background-alt);
 	color: var(--color-text-alt);
@@ -319,6 +323,10 @@
 .streaks-tracker-risk {
 	background: rgba(235, 4, 0, 0.16);
 	color: #ff8f8f;
+}
+
+.tw-root--theme-light .streaks-tracker-risk {
+	color: #b00020;
 }
 
 .streaks-tracker-popout .persistent-notification__detail-text {
@@ -334,6 +342,7 @@
 
 .streaks-tracker-live {
 	color: var(--color-fill-live, #eb0400);
+	font-weight: bold;
 }
 
 .streaks-tracker-due {
@@ -342,6 +351,10 @@
 
 .streaks-tracker-expires {
 	color: #ff8f8f;
+}
+
+.tw-root--theme-light .streaks-tracker-expires {
+	color: #b00020;
 }
 
 .streaks-tracker-count {
