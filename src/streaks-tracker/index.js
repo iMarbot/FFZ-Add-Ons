@@ -24,6 +24,7 @@ const SETTING = {
 	showFollow: 'addon.streaks-tracker.show-follow',
 	showSave: 'addon.streaks-tracker.show-save',
 	stamp: 'addon.streaks-tracker.stamp',
+	expiresCountdown: 'addon.streaks-tracker.expires-countdown',
 	showBadge: 'addon.streaks-tracker.show-badge',
 	badgePending: 'addon.streaks-tracker.badge-pending'
 };
@@ -126,6 +127,24 @@ function formatStamp(value) {
 	}
 }
 
+// Hours are the nearest hour once an hour or more is left. Under an hour,
+// the nearest minute is used, and a last partial minute still counts as one.
+function expiringCountdown(value) {
+	const date = parsedTime(value);
+	if (!date)
+		return null;
+
+	const remaining = date.getTime() - Date.now();
+	if (remaining <= 0)
+		return null;
+
+	const minutesTotal = remaining / 60000;
+	if (minutesTotal >= 60)
+		return { count: Math.max(1, Math.round(minutesTotal / 60)), unit: 'hour' };
+
+	return { count: Math.max(1, Math.min(59, Math.round(minutesTotal))), unit: 'minute' };
+}
+
 function humanState(state) {
 	if (typeof state !== 'string')
 		return null;
@@ -169,6 +188,7 @@ class StreaksTracker extends Addon {
 
 		this._open = false;
 		this._timer = null;
+		this._countdown = null;
 		this._refreshing = null;
 		this._request = 0;
 		this._follows = new Map();
@@ -313,6 +333,18 @@ class StreaksTracker extends Addon {
 			changed: listChanged
 		});
 
+		this.settings.add(SETTING.expiresCountdown, {
+			default: true,
+			ui: {
+				sort: 10,
+				path: PAGE_LIST,
+				title: 'Expiring countdown',
+				description: 'Show a countdown for expiring streaks instead of the specific date and time.',
+				component: 'setting-check-box'
+			},
+			changed: listChanged
+		});
+
 		this.settings.add(SETTING.showBadge, {
 			default: true,
 			ui: {
@@ -362,6 +394,7 @@ class StreaksTracker extends Addon {
 		if (this.needsFollows() && this.view.entries.length)
 			this.loadFollows(this.view.entries, this._request);
 		this.renderAll();
+		this.scheduleCountdown();
 	}
 
 	flag(key) {
@@ -442,6 +475,8 @@ class StreaksTracker extends Addon {
 	onDisable() {
 		clearTimeout(this._timer);
 		this._timer = null;
+		clearTimeout(this._countdown);
+		this._countdown = null;
 		this._request++;
 
 		document.removeEventListener('click', this.onDocumentClick, true);
@@ -967,6 +1002,43 @@ class StreaksTracker extends Addon {
 		this._open = true;
 		this.renderAll();
 		this.refresh();
+		this.scheduleCountdown();
+	}
+
+	scheduleCountdown() {
+		clearTimeout(this._countdown);
+		this._countdown = null;
+		if (!this._open || !this.flag(SETTING.expiresCountdown))
+			return;
+
+		this._countdown = setTimeout(() => {
+			this._countdown = null;
+			if (!this._open)
+				return;
+			this.renderAll();
+			this.scheduleCountdown();
+		}, 30 * 1000);
+	}
+
+	expiresText(entry) {
+		if (this.flag(SETTING.expiresCountdown)) {
+			const left = expiringCountdown(entry.expiresAt);
+			if (left && left.unit === 'hour')
+				return this.t('addon.streaks-tracker.expires-hours', 'Expiring in {count, plural, one {# hour} other {# hours}}', left);
+			if (left)
+				return this.t('addon.streaks-tracker.expires-minutes', 'Expiring in {count, plural, one {# minute} other {# minutes}}', left);
+		}
+
+		const mode = this.stampMode();
+		if (mode === 'none')
+			return null;
+
+		const expires = formatStamp(entry.expiresAt);
+		if (!expires)
+			return null;
+		if (mode === 'date')
+			return this.t('addon.streaks-tracker.expires-date', 'Expiring on {date}', expires);
+		return this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires);
 	}
 
 	renderAll() {
@@ -1225,15 +1297,12 @@ class StreaksTracker extends Addon {
 			add(state);
 
 		const mode = this.stampMode();
-		const expires = formatStamp(entry.expiresAt);
-		if (expires && mode !== 'none') {
-			const text = mode === 'date'
-				? this.t('addon.streaks-tracker.expires-date', 'Expiring on {date}', expires)
-				: this.t('addon.streaks-tracker.expires', 'Expiring on {date} at {time}', expires);
-			add(createElement('span', { className: 'streaks-tracker-expires' }, text));
+		const expiresText = this.expiresText(entry);
+		if (expiresText) {
+			add(createElement('span', { className: 'streaks-tracker-expires' }, expiresText));
 			return detail;
 		}
-		if (expires || expiring)
+		if (formatStamp(entry.expiresAt) || expiring)
 			return detail;
 
 		if (mode === 'none')
@@ -1298,6 +1367,8 @@ class StreaksTracker extends Addon {
 		if (!this._open)
 			return;
 		this._open = false;
+		clearTimeout(this._countdown);
+		this._countdown = null;
 		for (const popout of document.querySelectorAll('.streaks-tracker-popout'))
 			popout.textContent = '';
 		this.syncOpen();
